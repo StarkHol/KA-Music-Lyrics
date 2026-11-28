@@ -19,6 +19,9 @@
 - 注册用 Lyricon 的 REGISTER_PROVIDER 广播，发到 com.android.systemui，因为 HyperLyrics 的歌词运行时在 SystemUI 里
 - manifest 里写了 lyricon_module 这一组元数据，HyperLyrics 扫描已安装应用时才认得出这个模块
 - 设置页有运行状态、一键重新注入、桌面图标开关
+- 顺手把 HyperMusicCover 的锁屏歌词弄成逐字了。它只在播放器是酷狗、网易云、酷我、QQ 这几家时才肯自己去酷狗抓 krc 逐字词，KA Music 不在名单里，所以模块在 SystemUI 里把媒体会话报成酷狗概念版，剩下让它自己走
+- 酷狗能搜到的歌，模块这边主动不推词，把位置让给 HyperMusicCover 自己抓的那份 krc，因为那份才是真正对到每个字的
+- 酷狗也没有的歌，就用网易云的 yrc 逐字；连 yrc 都没有，就按字数把整行时长切开，自己造一份词出来
 
 ## 大概的流程
 
@@ -44,6 +47,7 @@ src/com/ka/music/lyrics/
   XposedInit.java    模块入口，hook Application 和 MediaSession
   KaCore.java        创建并注册 Provider，推送歌词
   LyricRepo.java     网易云搜索、LRC 与 tlyric 解析
+  SystemUiHook.java  SystemUI 里的那部分：换媒体会话包名、给 HyperMusicCover 的行模型补词
   MainActivity.java  设置页
 res/values/          字符串、lyricon_module_tags
 res/mipmap-*/        各密度图标
@@ -82,12 +86,19 @@ keytool -genkeypair -keystore kam.jks -storepass kam12345 -keypass kam12345 \
 
 懒得自己编的话，可以在 [Releases](https://github.com/StarkHol/KA-Music-Lyrics/releases) 里直接下现成的 APK。自己构建也行，见上一节。
 
-1. 装 APK，在 LSPosed 里启用，作用域勾上 KA Music
+1. 装 APK，在 LSPosed 里启用，作用域勾上 KA Music；要让 HyperMusicCover 的锁屏歌词逐字，SystemUI 也要勾
 2. 打开模块设置页，点一下重启模块
 3. 到 HyperLyrics Enhanced 的 Lyricon 配置里，已安装的独立 Provider 模块下面会出现 KA-Music歌词
 4. 放歌就行
 
 ## 更新记录
+2026-11
+- HyperMusicCover 的锁屏歌词能逐字亮了。它自己在歌词来源上写死了几个播放器名，只有那几家才肯去酷狗抓 krc，所以模块在 SystemUI 里把 KA Music 报成酷狗概念版，接下来交给它自己
+- 酷狗能搜到的歌，模块主动不推词让位，不然行级歌词会盖掉它已经抓到的逐字数据
+- 网易云没有 yrc 的歌，按字数把整行时长均分，自己造一份词对象塞过去
+- 搜歌改成按分数排前三个候选逐个试，时长差超过 12 秒的直接丢掉，不容易再配到伴奏版
+- 解析出来不到 6 行的结果不推了，这种数据会让 HyperMusicCover 误判成纯音乐，还不如让它自己上网找
+- 设置页的「打开 KA Music」在 Android 11 以上打不开，补了包可见性声明
 
 2026-10
 

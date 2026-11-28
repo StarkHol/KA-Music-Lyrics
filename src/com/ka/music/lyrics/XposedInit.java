@@ -17,6 +17,10 @@ public class XposedInit implements IXposedHookLoadPackage {
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lp) {
+        if (SystemUiHook.SYSTEMUI_PKG.equals(lp.packageName)) {
+            SystemUiHook.install(lp.classLoader);
+            return;
+        }
         if (!KaCore.TARGET_PKG.equals(lp.packageName)) {
             return;
         }

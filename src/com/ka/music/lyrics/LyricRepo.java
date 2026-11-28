@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import io.github.proify.lyricon.lyric.model.LyricWord;
 import io.github.proify.lyricon.lyric.model.RichLyricLine;
 import io.github.proify.lyricon.lyric.model.Song;
 
@@ -26,6 +27,13 @@ public final class LyricRepo {
 
     private static final Pattern TIME_TAG =
             Pattern.compile("\\[(\\d{1,3}):(\\d{1,2})(?:[.:](\\d{1,3}))?\\]");
+
+    /** 网易云逐字歌词：一行是 [行起点,行时长](字起点,字时长,0)字… */
+    private static final Pattern YRC_LINE =
+            Pattern.compile("^\\[(\\d+),(\\d+)\\](.*)$");
+
+    private static final Pattern YRC_WORD =
+            Pattern.compile("\\((\\d+),(\\d+),\\d+\\)([^(]*)");
 
     private LyricRepo() {
     }
@@ -38,6 +46,52 @@ public final class LyricRepo {
                 }
             };
 
+    /** 没带逐字的行按字数均分整行时长，补出词对象，锁屏才有逐字效果。 */
+    private static List<RichLyricLine> ensureWords(List<RichLyricLine> lines) {
+        if (lines == null) {
+            return null;
+        }
+        int filled = 0;
+        for (RichLyricLine line : lines) {
+            if (line == null || line.getText() == null || line.getText().trim().isEmpty()) {
+                continue;
+            }
+            if (line.getWords() != null && !line.getWords().isEmpty()) {
+                continue;
+            }
+            List<LyricWord> ws = synthWords(line);
+            if (ws == null || ws.isEmpty()) {
+                continue;
+            }
+            line.setWords(ws);
+            filled++;
+        }
+        android.util.Log.i("KAMLyrics", "synth words on " + filled + "/" + lines.size() + " lines");
+        return lines;
+    }
+
+    private static List<LyricWord> synthWords(RichLyricLine line) {
+        String text = line.getText().trim();
+        int n = text.length();
+        long begin = line.getBegin();
+        long end = line.getEnd();
+        if (end <= begin) {
+            end = begin + n * 240L;
+        }
+        long step = Math.max(1L, (end - begin) / n);
+        List<LyricWord> out = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            long sb = begin + step * i;
+            long se = (i == n - 1) ? end : sb + step;
+            out.add(new LyricWord(sb, se, se - sb, text.substring(i, i + 1), null));
+        }
+        return out;
+    }
+
+    /** 记住已让位给 HyperMusicCover 的歌，避免每次都重新探测。 */
+    private static final java.util.Set<String> DEFER =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
+
     public static Song fetch(String title, String artist, long duration) {
         android.util.Log.i("KAMLyrics", "fetch " + title);
         String key = title + "|" + artist + "|" + duration;
@@ -48,10 +102,19 @@ public final class LyricRepo {
                 return hit;
             }
         }
+        if (DEFER.contains(key)) {
+            return null;
+        }
+        //酷狗搜得到就先让位：HyperMusicCover 自己会去抓 krc，那份是真逐字
+        Song kg = kugou(title, artist, duration);
+        if (kg != null) {
+            android.util.Log.i("KAMLyrics", "defer to hmc krc: " + title);
+            DEFER.add(key);
+            return null;
+        }
         Song song = netease(title, artist, duration);
         if (song == null) {
-            android.util.Log.i("KAMLyrics", "netease miss, try kugou");
-            song = kugou(title, artist, duration);
+            song = kg;
         }
         if (song == null) {
             //偶尔会被接口限流，停两秒再整一轮
@@ -74,19 +137,64 @@ public final class LyricRepo {
     }
 
     private static Song netease(String title, String artist, long duration) {
-        long id = searchId(title, artist, duration);
-        if (id <= 0) {
+        List<Long> ids = searchCandidates(title, artist, duration);
+        if (ids.isEmpty()) {
             android.util.Log.i("KAMLyrics", "netease no id for " + title);
             return null;
         }
-        String lrc = fetchLrc(id);
-        if (lrc == null || lrc.trim().isEmpty()) {
-            android.util.Log.i("KAMLyrics", "netease no lrc for " + title + " id=" + id);
-            return null;
+        Song lineOnly = null;
+        for (long candidate : ids) {
+            Song s = neteaseSong(candidate, title, artist, duration);
+            if (s == null) {
+                continue;
+            }
+            if (hasWords(s)) {
+                return s;
+            }
+            if (lineOnly == null) {
+                lineOnly = s;
+            }
         }
-        List<RichLyricLine> lines = parseLrc(lrc, transMap(fetchTrans(id)));
+        return lineOnly;
+    }
+
+    private static boolean hasWords(Song s) {
+        List<RichLyricLine> ls = s.getLyrics();
+        if (ls == null) {
+            return false;
+        }
+        for (RichLyricLine l : ls) {
+            if (l.getWords() != null && !l.getWords().isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Song neteaseSong(long id, String title, String artist, long duration) {
+        JSONObject root = fetchLyric(id);
+        String lrc = lyricText(root, "lrc");
+        String yrc = lyricText(root, "yrc");
+        String tlyric = lyricText(root, "tlyric");
+        String ytlrc = lyricText(root, "ytlrc");
+        // ytlrc 的时间戳跟 yrc 完全对齐，优先用它
+        java.util.Map<Long, String> trans = transMap(ytlrc != null ? ytlrc : tlyric);
+        List<RichLyricLine> lines = parseYrc(yrc, trans, parseYrcWords(ytlrc));
+        boolean timed = !lines.isEmpty();
+        if (!timed) {
+            if (lrc == null || lrc.trim().isEmpty()) {
+                android.util.Log.i("KAMLyrics", "netease no lyric for " + title + " id=" + id);
+                return null;
+            }
+            lines = parseLrc(lrc, trans);
+        }
         if (lines.isEmpty()) {
             android.util.Log.i("KAMLyrics", "netease parse empty for " + title + " id=" + id);
+            return null;
+        }
+        if (lines.size() < 6) {
+            //只剩几行的大概率是伴奏版或残缺数据，宁可不要，让 HyperMusicCover 自己上网补
+            android.util.Log.i("KAMLyrics", "netease too few lines=" + lines.size() + " id=" + id);
             return null;
         }
         Song song = new Song();
@@ -98,14 +206,21 @@ public final class LyricRepo {
             total = lines.get(lines.size() - 1).getEnd();
         }
         song.setDuration(total);
-        song.setLyrics(lines);
+        song.setLyrics(ensureWords(lines));
         int tc = 0;
         for (RichLyricLine l : lines) {
             if (l.getTranslation() != null && !l.getTranslation().isEmpty()) {
                 tc++;
             }
         }
-        android.util.Log.i("KAMLyrics", "trans lines=" + tc + "/" + lines.size());
+        int wc = 0;
+        for (RichLyricLine l : lines) {
+            if (l.getWords() != null && !l.getWords().isEmpty()) {
+                wc++;
+            }
+        }
+        android.util.Log.i("KAMLyrics", "trans lines=" + tc + "/" + lines.size()
+                + " yrc=" + timed + " wordLines=" + wc);
         return song;
     }
 
@@ -205,7 +320,7 @@ public final class LyricRepo {
             song.setName(title);
             song.setArtist(artist);
             song.setDuration(duration > 0 ? duration : lines.get(lines.size() - 1).getEnd());
-            song.setLyrics(lines);
+            song.setLyrics(ensureWords(lines));
             android.util.Log.i("KAMLyrics", "kugou hit lines=" + lines.size());
             return song;
         } catch (Throwable t) {
@@ -307,34 +422,220 @@ public final class LyricRepo {
         }
     }
 
-    private static String fetchLrc(long id) {
+    /**
+     * 按匹配度排好序的候选 id，最多取 3 个。
+     * 先按"歌名 + 歌手 + 时长"打分，时长差超过 12 秒的候选直接丢掉，
+     * 避免匹配到伴奏版、翻唱版那种只剩几行歌词的结果。
+     */
+    private static List<Long> searchCandidates(String title, String artist, long duration) {
+        List<Long> out = new java.util.ArrayList<>();
         try {
-            String url = "https://music.163.com/api/song/lyric?id=" + id + "&lv=-1&kv=-1&tv=-1";
-            JSONObject root = new JSONObject(httpGet(url));
-            JSONObject lrc = root.optJSONObject("lrc");
-            if (lrc == null) {
-                return null;
+            String keyword = title + (artist == null || artist.isEmpty() ? "" : " " + artist);
+            JSONArray songs = searchRaw("/api/search/get", keyword);
+            if (songs == null || songs.length() == 0) {
+                try {
+                    Thread.sleep(400L);
+                } catch (InterruptedException ignored) {
+                }
+                songs = searchRaw("/api/search/get/web", keyword);
             }
-            return lrc.optString("lyric", null);
+            if (songs == null || songs.length() == 0) {
+                return out;
+            }
+            java.util.TreeMap<Integer, Long> ranked =
+                    new java.util.TreeMap<>(java.util.Collections.reverseOrder());
+            for (int i = 0; i < songs.length(); i++) {
+                JSONObject s = songs.optJSONObject(i);
+                if (s == null) {
+                    continue;
+                }
+                String name = s.optString("name", "");
+                String singer = "";
+                JSONArray arr = s.optJSONArray("artists");
+                if (arr != null && arr.length() > 0) {
+                    JSONObject a0 = arr.optJSONObject(0);
+                    if (a0 != null) {
+                        singer = a0.optString("name", "");
+                    }
+                }
+                long dur = s.optLong("duration", 0L);
+                if (dur > 0 && duration > 0 && Math.abs(dur - duration) > 12000L) {
+                    continue;
+                }
+                int score = 0;
+                if (name.equals(title)) {
+                    score += 3;
+                } else if (name.contains(title) || title.contains(name)) {
+                    score += 1;
+                }
+                if (artist != null && !artist.isEmpty() && !singer.isEmpty()
+                        && (singer.contains(artist) || artist.contains(singer))) {
+                    score += 3;
+                }
+                if (dur > 0 && duration > 0 && Math.abs(dur - duration) < 3000L) {
+                    score += 2;
+                }
+                long id = s.optLong("id", -1L);
+                if (id > 0) {
+                    ranked.put(score * 1000 + i, id);
+                }
+            }
+            for (Long id : ranked.values()) {
+                out.add(id);
+                if (out.size() >= 3) {
+                    break;
+                }
+            }
+        } catch (Throwable t) {
+            android.util.Log.i("KAMLyrics", "search err " + t);
+        }
+        return out;
+    }
+
+    /** 一次把 lrc / yrc / 翻译都取回来，省一次请求。 */
+    private static JSONObject fetchLyric(long id) {
+        try {
+            String url = "https://music.163.com/api/song/lyric?id=" + id
+                    + "&lv=-1&kv=-1&tv=-1&yv=1";
+            return new JSONObject(httpGet(url));
         } catch (Throwable t) {
             return null;
         }
     }
 
-    /** 取网易云的翻译歌词（tlyric）。 */
-    private static String fetchTrans(long id) {
-        try {
-            String url = "https://music.163.com/api/song/lyric?id=" + id + "&lv=-1&kv=-1&tv=-1";
-            JSONObject root = new JSONObject(httpGet(url));
-            JSONObject tr = root.optJSONObject("tlyric");
-            if (tr == null) {
-                return null;
-            }
-            String s = tr.optString("lyric", null);
-            return (s == null || s.trim().isEmpty()) ? null : s;
-        } catch (Throwable t) {
+    private static String lyricText(JSONObject root, String key) {
+        if (root == null) {
             return null;
         }
+        JSONObject o = root.optJSONObject(key);
+        if (o == null) {
+            return null;
+        }
+        String s = o.optString("lyric", null);
+        return (s == null || s.trim().isEmpty()) ? null : s;
+    }
+
+    /** 逐字翻译：行起点 -> 那一行的逐字列表。 */
+    private static java.util.Map<Long, List<LyricWord>> parseYrcWords(String raw) {
+        java.util.Map<Long, List<LyricWord>> out =
+                new java.util.HashMap<Long, List<LyricWord>>();
+        for (RichLyricLine line : parseYrc(raw, null, null)) {
+            if (line.getWords() != null && !line.getWords().isEmpty()) {
+                out.put(Long.valueOf(line.getBegin()), line.getWords());
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 解析网易云 yrc 逐字歌词，一行形如
+     * [行起点,行时长](字起点,字时长,0)字(字起点,字时长,0)字…
+     */
+    private static List<RichLyricLine> parseYrc(String raw, java.util.Map<Long, String> trans,
+                                                java.util.Map<Long, List<LyricWord>> transWords) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<RichLyricLine> out = new ArrayList<RichLyricLine>();
+        java.util.Set<Long> seen = new java.util.HashSet<Long>();
+        for (String line : raw.split("\n")) {
+            String s = line == null ? "" : line.trim();
+            if (s.isEmpty()) {
+                continue;
+            }
+            Matcher m = YRC_LINE.matcher(s);
+            if (!m.find()) {
+                continue;
+            }
+            long begin = Long.parseLong(m.group(1));
+            long dur = Long.parseLong(m.group(2));
+            List<LyricWord> words = new ArrayList<LyricWord>();
+            StringBuilder sb = new StringBuilder();
+            Matcher w = YRC_WORD.matcher(m.group(3));
+            while (w.find()) {
+                long wb = Long.parseLong(w.group(1));
+                long wd = Long.parseLong(w.group(2));
+                String text = w.group(3);
+                if (text.isEmpty()) {
+                    continue;
+                }
+                sb.append(text);
+                words.add(new LyricWord(wb, wb + wd, wd, text, null));
+            }
+            String text = sb.toString().trim();
+            if (text.isEmpty() || words.isEmpty()) {
+                continue;
+            }
+            if (!seen.add(Long.valueOf(begin))) {
+                continue;
+            }
+            long end = begin + dur;
+            if (end <= begin) {
+                end = begin + 3000L;
+            }
+            String tr = (trans == null) ? null : nearestText(trans, begin);
+            List<LyricWord> trWords = null;
+            if (transWords != null && !transWords.isEmpty()) {
+                trWords = transWords.get(Long.valueOf(begin));
+                if (trWords == null) {
+                    trWords = nearestWords(transWords, begin);
+                }
+            }
+            out.add(new RichLyricLine(begin, end, end - begin, false,
+                    null, text, words, null, null, tr, trWords, null));
+        }
+        if (out.isEmpty()) {
+            return out;
+        }
+        Collections.sort(out, new Comparator<RichLyricLine>() {
+            @Override
+            public int compare(RichLyricLine a, RichLyricLine b) {
+                return Long.compare(a.getBegin(), b.getBegin());
+            }
+        });
+        // 行尾巴别盖到下一行开头
+        for (int i = 0; i + 1 < out.size(); i++) {
+            RichLyricLine cur = out.get(i);
+            long next = out.get(i + 1).getBegin();
+            if (next > cur.getBegin() && cur.getEnd() > next) {
+                cur.setEnd(next);
+                cur.setDuration(next - cur.getBegin());
+            }
+        }
+        return out;
+    }
+
+    /** 翻译行的时间和 yrc 差几十毫秒很常见，取最近的一条。 */
+    private static String nearestText(java.util.Map<Long, String> map, long begin) {
+        long bestKey = -1;
+        long bestDiff = Long.MAX_VALUE;
+        for (java.util.Map.Entry<Long, String> e : map.entrySet()) {
+            long d = Math.abs(e.getKey().longValue() - begin);
+            if (d < bestDiff) {
+                bestDiff = d;
+                bestKey = e.getKey().longValue();
+            }
+        }
+        if (bestKey < 0 || bestDiff > 800L) {
+            return null;
+        }
+        return map.get(Long.valueOf(bestKey));
+    }
+
+    private static List<LyricWord> nearestWords(java.util.Map<Long, List<LyricWord>> map, long begin) {
+        long bestKey = -1;
+        long bestDiff = Long.MAX_VALUE;
+        for (java.util.Map.Entry<Long, List<LyricWord>> e : map.entrySet()) {
+            long d = Math.abs(e.getKey().longValue() - begin);
+            if (d < bestDiff) {
+                bestDiff = d;
+                bestKey = e.getKey().longValue();
+            }
+        }
+        if (bestKey < 0 || bestDiff > 800L) {
+            return null;
+        }
+        return map.get(Long.valueOf(bestKey));
     }
 
     /** 把翻译 LRC 转成 时间(毫秒) -> 翻译文本 的映射。 */

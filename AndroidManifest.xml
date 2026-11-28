@@ -1,10 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.ka.music.lyrics"
-    android:versionCode="2"
-    android:versionName="1.0.1">
-
+    android:versionCode="3"
+    android:versionName="1.1.0">
     <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Android 11 起要显式声明能看见哪些包，否则 getLaunchIntentForPackage 会返回 null -->
+    <queries>
+        <package android:name="com.hoilai.mm.music" />
+        <package android:name="com.juren233.hyperlyricsenhanced" />
+        <package android:name="com.github.zyl6932.HyperMusicCover" />
+    </queries>
+
 
     <application
         android:allowBackup="false"
