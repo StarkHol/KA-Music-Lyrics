@@ -8,7 +8,7 @@
 
 这个模块是自己用的，写它的原因就是想让状态栏能看歌词，顺手开源出来。
 
-只在 Redmi Turbo 5 Max（HyperOS 3 / Android 16）、LSPosed 2.2.1、HyperLyrics Enhanced 1.0.26 这一套上跑通过。别的机型、别的系统版本、别的歌词工具理论上能用，但我没测过，也不打算为兼容性到处改。代码不长，看不懂的地方可以直接改，改坏了重装就行。
+只在 Redmi Turbo 5 Max（HyperOS 4 / Android 17）、LSPosed 2.2.2、HyperLyrics Enhanced 8.4.1 这一套上跑通过。别的机型、别的系统版本、别的歌词工具理论上能用，但我没测过，也不打算为兼容性到处改。代码不长，看不懂的地方可以直接改，改坏了重装就行。
 
 哪天 KA Music 换歌词源、或者 Lyricon 的接口变了，这模块就可能失效。失效了不一定修。
 
